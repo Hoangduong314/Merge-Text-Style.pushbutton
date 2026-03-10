@@ -1,73 +1,74 @@
-#! python3
 # -*- coding: utf-8 -*-
+from pyrevit import revit, DB, forms, script
 
-import math
-from pyrevit import revit, DB, forms
+# Lấy document hiện tại
+doc = revit.doc
 
-# --- CẤU HÌNH ---
-ANGLE_DEGREE = 45.0
-CLOCKWISE = True # True = Cùng chiều kim đồng hồ
+def main():
+    # 1. Thu thập tất cả các Text Styles (TextNoteType) trong dự án
+    text_types = DB.FilteredElementCollector(doc).OfClass(DB.TextNoteType).ToElements()
+    
+    if not text_types:
+        forms.alert("Không tìm thấy Text Style nào trong dự án.", exitscript=True)
 
-# Chuyển đổi độ sang radian (Revit dùng radian)
-angle_rad = math.radians(ANGLE_DEGREE)
-if CLOCKWISE:
-    angle_rad = -angle_rad # Thêm dấu âm để xoay chiều kim đồng hồ
+    # Tạo một dictionary để dễ dàng gọi Type dựa trên Tên
+    type_dict = {t.Name: t for t in text_types}
+    type_names = sorted(type_dict.keys())
 
-# Lấy các đối tượng đang chọn
-selection = revit.get_selection()
-if not selection:
-    forms.alert("Vui lòng chọn ít nhất một đối tượng!", exitscript=True)
-
-# Hàm tìm tâm của đối tượng
-def get_element_center(element):
-    try:
-        # Trường hợp 1: Đối tượng dạng điểm (Cột, Bàn ghế, Đèn...)
-        if hasattr(element.Location, "Point"):
-            return element.Location.Point
+    # 2. UI: Chọn Text Style CHUẨN (Target)
+    target_name = forms.SelectFromList.show(
+        type_names,
+        title="1. Chọn Text Style CHUẨN (Sẽ được giữ lại)",
+        multiselect=False
+    )
+    if not target_name:
+        script.exit() # Dừng script nếu người dùng ấn Cancel
         
-        # Trường hợp 2: Đối tượng dạng đường (Dầm, Tường, Ống nước...)
-        elif hasattr(element.Location, "Curve"):
-            curve = element.Location.Curve
-            # Lấy trung điểm của đường cong (p0 + p1) / 2
-            p0 = curve.GetEndPoint(0)
-            p1 = curve.GetEndPoint(1)
-            return (p0 + p1) / 2.0
-            
-        # Trường hợp 3: Các đối tượng khác (Sàn, Mái...) -> Dùng BoundingBox
-        else:
-            bbox = element.get_BoundingBox(None)
-            if bbox:
-                return (bbox.Min + bbox.Max) / 2.0
-    except Exception:
-        return None
-    return None
+    target_type = type_dict[target_name]
 
-# Bắt đầu Transaction
-with revit.Transaction("Xoay đối tượng tại tâm"):
-    count = 0
-    for el in selection:
-        # Bỏ qua nếu đối tượng bị Pin (Ghim)
-        if el.Pinned:
-            print("Bỏ qua đối tượng ID {} vì đang bị Pin.".format(el.Id))
-            continue
+    # 3. UI: Chọn các Text Style THỪA (Source)
+    # Loại bỏ Text Style chuẩn ra khỏi danh sách chọn thừa
+    source_names = [name for name in type_names if name != target_name]
+    selected_source_names = forms.SelectFromList.show(
+        source_names,
+        title="2. Chọn các Text Style CẦN XÓA (Sẽ merge vào kiểu chuẩn)",
+        multiselect=True
+    )
+    
+    if not selected_source_names:
+        script.exit()
 
-        # Tìm tâm
-        center_point = get_element_center(el)
+    source_type_ids = [type_dict[name].Id for name in selected_source_names]
+
+    # 4. Bắt đầu Transaction để thay đổi dữ liệu trong Revit
+    changed_count = 0
+    deleted_count = 0
+    
+    with revit.Transaction("Merge Text Styles"):
+        # Lấy toàn bộ các phần tử Text (TextNote) trong dự án
+        all_text_notes = DB.FilteredElementCollector(doc)\
+                           .OfClass(DB.TextNote)\
+                           .WhereElementIsNotElementType()\
+                           .ToElements()
         
-        if center_point:
-            # Tạo trục xoay thẳng đứng (Z axis) đi qua tâm đối tượng
-            # Line.CreateBound(Điểm bắt đầu, Điểm kết thúc)
-            axis_p1 = center_point
-            axis_p2 = DB.XYZ(center_point.X, center_point.Y, center_point.Z + 10)
-            rotation_axis = DB.Line.CreateBound(axis_p1, axis_p2)
-            
+        # Bước 4.1: Đổi Type cho các Text sử dụng kiểu thừa
+        for note in all_text_notes:
+            if note.GetTypeId() in source_type_ids:
+                note.ChangeTypeId(target_type.Id)
+                changed_count += 1
+                
+        # Bước 4.2: Xóa (Purge) các Text Style thừa
+        for t_id in source_type_ids:
             try:
-                # Thực hiện xoay
-                DB.ElementTransformUtils.RotateElement(revit.doc, el.Id, rotation_axis, angle_rad)
-                count += 1
+                doc.Delete(t_id)
+                deleted_count += 1
             except Exception as e:
-                print("Lỗi khi xoay ID {}: {}".format(el.Id, e))
-        else:
-            print("Không tìm được tâm cho ID {}".format(el.Id))
+                # Xử lý trường hợp không thể xóa (ví dụ do Revit đang khóa)
+                print("Không thể xóa Text Style ID {}: {}".format(t_id, e))
 
-    print("Đã xoay thành công {} đối tượng.".format(count))
+    # 5. Thông báo kết quả
+    forms.alert("Thành công!\n\n- Đã chuyển đổi: {} text notes sang kiểu '{}'.\n- Đã xóa: {} text styles thừa."
+                .format(changed_count, target_name, deleted_count))
+
+if __name__ == '__main__':
+    main()
